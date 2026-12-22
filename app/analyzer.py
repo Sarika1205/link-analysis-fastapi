@@ -1,3 +1,5 @@
+"""Link extraction, classification, status checking and SEO scoring."""
+
 import asyncio
 import time
 from collections import Counter
@@ -13,10 +15,10 @@ from app.models import (
     LinkItem,
     LinkSummary,
 )
+from app.security import UnsafeURLError, build_client, fetch
 
-USER_AGENT = (
-    "Mozilla/5.0 (compatible; DxoraLinkAnalyzer/1.0; +https://github.com)"
-)
+MAX_STATUS_CHECKS = 15
+STATUS_CHECK_DEADLINE_SECONDS = 8.0
 
 
 def _normalize_domain(netloc: str) -> str:
@@ -39,7 +41,7 @@ def _classify_link(raw_href: str, resolved_url: str, base_domain: str) -> str:
 
     parsed = urlparse(resolved_url)
     if parsed.scheme in ("http", "https"):
-        link_domain = _normalize_domain(parsed.netloc)
+        link_domain = _normalize_domain(parsed.hostname or "")
         if link_domain == base_domain:
             return "internal"
         return "external"
@@ -47,26 +49,37 @@ def _classify_link(raw_href: str, resolved_url: str, base_domain: str) -> str:
     return "other"
 
 
-async def _check_single_url(client: httpx.AsyncClient, url: str) -> Tuple[str, int | None]:
+async def _check_single_url(
+    client: httpx.AsyncClient, url: str
+) -> Tuple[str, int | None, bool]:
+    """Return (url, status_code, blocked). Status is None if unreachable."""
     try:
-        resp = await client.head(url, follow_redirects=True, timeout=5.0)
-        if resp.status_code in (405, 403):
-            resp = await client.get(url, follow_redirects=True, timeout=5.0)
-        return url, resp.status_code
+        result = await fetch(
+            client, url, method="HEAD", max_bytes=0, deadline=STATUS_CHECK_DEADLINE_SECONDS
+        )
+        if result.status_code in (403, 405):
+            result = await fetch(
+                client, url, method="GET", max_bytes=0, deadline=STATUS_CHECK_DEADLINE_SECONDS
+            )
+        return url, result.status_code, False
+    except UnsafeURLError:
+        return url, None, True
     except Exception:
-        return url, None
+        return url, None, False
 
 
-async def _verify_links_health(urls: List[str]) -> dict[str, int | None]:
-    unique_http_urls = list(dict.fromkeys(urls))[:15]
+async def _verify_links_health(
+    urls: List[str], client: httpx.AsyncClient
+) -> dict[str, int | None]:
+    """Concurrently check up to ``MAX_STATUS_CHECKS`` unique URLs.
+
+    URLs that point at non-public addresses are skipped (not reported).
+    """
+    unique_http_urls = list(dict.fromkeys(urls))[:MAX_STATUS_CHECKS]
     if not unique_http_urls:
         return {}
-
-    headers = {"User-Agent": USER_AGENT}
-    async with httpx.AsyncClient(headers=headers, verify=False) as client:
-        tasks = [_check_single_url(client, u) for u in unique_http_urls]
-        results = await asyncio.gather(*tasks)
-    return dict(results)
+    results = await asyncio.gather(*(_check_single_url(client, u) for u in unique_http_urls))
+    return {url: code for url, code, blocked in results if not blocked}
 
 
 def _compute_seo_score(summary: LinkSummary, items: List[LinkItem]) -> Tuple[int, List[str]]:
@@ -121,17 +134,43 @@ def _compute_seo_score(summary: LinkSummary, items: List[LinkItem]) -> Tuple[int
     return max(0, score), recommendations
 
 
-async def analyze_url(target_url: str, check_status: bool = False) -> LinkAnalysisResponse:
-    start_time = time.perf_counter()
-    headers = {"User-Agent": USER_AGENT}
+class TargetHTTPError(Exception):
+    """The target page responded with an HTTP error status."""
 
-    async with httpx.AsyncClient(headers=headers, follow_redirects=True, timeout=12.0) as client:
-        response = await client.get(target_url)
-        response.raise_for_status()
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Target URL returned HTTP {status_code}")
+        self.status_code = status_code
+
+
+async def analyze_url(
+    target_url: str,
+    check_status: bool = False,
+    client: httpx.AsyncClient | None = None,
+) -> LinkAnalysisResponse:
+    """Fetch ``target_url`` and return a full link analysis.
+
+    ``client`` is injectable for tests; by default an SSRF-guarded client is used.
+    """
+    owns_client = client is None
+    client = client or build_client()
+    try:
+        return await _analyze(target_url, check_status, client)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def _analyze(
+    target_url: str, check_status: bool, client: httpx.AsyncClient
+) -> LinkAnalysisResponse:
+    start_time = time.perf_counter()
+    response = await fetch(client, target_url)
+    if response.status_code >= 400:
+        raise TargetHTTPError(response.status_code)
 
     elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-    final_url = str(response.url)
-    base_domain = _normalize_domain(urlparse(final_url).netloc)
+    final_url = response.url
+    base_domain = _normalize_domain(urlparse(final_url).hostname or "")
 
     soup = BeautifulSoup(response.text, "html.parser")
     page_title = soup.title.string.strip() if soup.title and soup.title.string else None
@@ -143,8 +182,12 @@ async def analyze_url(target_url: str, check_status: bool = False) -> LinkAnalys
 
     for tag in raw_anchors:
         raw_href = tag.get("href", "")
-        resolved = urljoin(final_url, raw_href) if raw_href else final_url
-        category = _classify_link(raw_href, resolved, base_domain)
+        try:
+            resolved = urljoin(final_url, raw_href) if raw_href else final_url
+            category = _classify_link(raw_href, resolved, base_domain)
+            parsed_resolved = urlparse(resolved)
+        except ValueError:  # malformed href, e.g. an unbalanced IPv6 bracket
+            resolved, category, parsed_resolved = raw_href, "other", urlparse("")
 
         # Extract meaningful anchor text (fallback to aria-label or title)
         anchor_text = " ".join(tag.get_text(strip=True).split())
@@ -158,11 +201,10 @@ async def analyze_url(target_url: str, check_status: bool = False) -> LinkAnalys
             rel_list = [str(r).lower() for r in rel_attr]
 
         target_attr = tag.get("target")
-        parsed_resolved = urlparse(resolved)
         is_https = parsed_resolved.scheme == "https"
 
-        if category == "external" and parsed_resolved.netloc:
-            external_domains[_normalize_domain(parsed_resolved.netloc)] += 1
+        if category == "external" and parsed_resolved.hostname:
+            external_domains[_normalize_domain(parsed_resolved.hostname)] += 1
 
         if category in ("internal", "external") and parsed_resolved.scheme in ("http", "https"):
             http_urls_to_check.append(resolved)
@@ -182,7 +224,7 @@ async def analyze_url(target_url: str, check_status: bool = False) -> LinkAnalys
 
     status_map: dict[str, int | None] = {}
     if check_status and http_urls_to_check:
-        status_map = await _verify_links_health(http_urls_to_check)
+        status_map = await _verify_links_health(http_urls_to_check, client)
         for item in parsed_items:
             if item.resolved_url in status_map:
                 code = status_map[item.resolved_url]
